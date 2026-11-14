@@ -17,9 +17,42 @@ use speakers::{ReportBuilder, ResourceBinding, SpeakerLookup, SpeakerMatch, Spea
 use std::collections::{BTreeMap, HashMap};
 
 /// Discovered characters need this many CN lines when they have neither
-/// voice packs nor portraits; unmatched speakers need as many to be listed
-/// as story persons.
+/// voice packs nor portraits; unmatched speakers with as many are listed as
+/// story persons.
 pub const STORY_PERSON_MIN_LINES: usize = 200;
+/// Unmatched speakers with this many voiced lines are story persons too,
+/// whatever their CN line count: many voiced NPCs speak mostly in scripts
+/// that have no CN copy.
+pub const STORY_PERSON_MIN_VOICED: usize = 50;
+
+/// One unmatched speaker's lines, for deciding whether it is a story person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeakerLines {
+    pub cn: usize,
+    pub voiced_cn: usize,
+    pub voiced_original: usize,
+}
+
+impl SpeakerLines {
+    pub fn add(&mut self, line: &StoryLine) {
+        let cn = line.is_cn();
+        self.cn += usize::from(cn);
+        if line.voiced {
+            if cn {
+                self.voiced_cn += 1;
+            } else {
+                self.voiced_original += 1;
+            }
+        }
+    }
+
+    /// Every CN script has an original-region twin with the same lines, so
+    /// the two sides are compared, never added.
+    pub fn is_story_person(&self) -> bool {
+        self.cn >= STORY_PERSON_MIN_LINES
+            || self.voiced_cn.max(self.voiced_original) >= STORY_PERSON_MIN_VOICED
+    }
+}
 
 /// Where a character entry came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -108,6 +141,8 @@ pub struct StoryLine {
     pub speaker: Option<String>,
     /// `Arg2`: the character setting key whose image this line shows.
     pub character_key: Option<String>,
+    /// At least one of its voices resolved to an audio cue.
+    pub voiced: bool,
 }
 
 impl StoryLine {
@@ -139,6 +174,7 @@ pub fn story_lines(index: &StoryIndex) -> Vec<StoryLine> {
             character_key: line.character_key(),
             script: line.identity.script.clone(),
             speaker: line.speaker.clone(),
+            voiced: line.voices.iter().any(|voice| voice.cue.is_some()),
         })
         .collect()
 }
@@ -491,6 +527,7 @@ mod tests {
             script: script.into(),
             speaker: speaker.map(String::from),
             character_key: None,
+            voiced: false,
         }
     }
 
@@ -501,6 +538,7 @@ mod tests {
                 script: "CN_M01001.book".into(),
                 speaker: Some(speaker.into()),
                 character_key: Some(key.into()),
+                voiced: false,
             };
             count
         ]
@@ -818,5 +856,48 @@ mod tests {
         assert!(line("CN_M01001", None).is_cn());
         assert!(line("cn_x", None).is_cn());
         assert!(!line("M01001", None).is_cn());
+    }
+
+    fn counted(lines: &[(&str, bool, usize)]) -> SpeakerLines {
+        let mut counts = SpeakerLines::default();
+        for &(script, voiced, count) in lines {
+            let mut story_line = line(script, Some("某人"));
+            story_line.voiced = voiced;
+            for _ in 0..count {
+                counts.add(&story_line);
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn story_persons_need_cn_lines_or_voiced_lines() {
+        let enough_cn = counted(&[("CN_M01001", false, STORY_PERSON_MIN_LINES)]);
+        assert!(enough_cn.is_story_person());
+        let few_cn = counted(&[("CN_M01001", false, STORY_PERSON_MIN_LINES - 1)]);
+        assert!(!few_cn.is_story_person());
+        // Unvoiced lines in original-region scripts never count.
+        assert!(!counted(&[("M20001", false, 1000)]).is_story_person());
+        for script in ["CN_M01001", "M20001"] {
+            let voiced = counted(&[(script, true, STORY_PERSON_MIN_VOICED)]);
+            assert!(voiced.is_story_person(), "{script}");
+            let short = counted(&[(script, true, STORY_PERSON_MIN_VOICED - 1)]);
+            assert!(!short.is_story_person(), "{script}");
+        }
+    }
+
+    #[test]
+    fn voiced_lines_of_twin_scripts_are_not_added_up() {
+        let half = STORY_PERSON_MIN_VOICED / 2 + 1;
+        let counts = counted(&[("CN_M01001", true, half), ("M01001", true, half)]);
+        assert_eq!(
+            counts,
+            SpeakerLines {
+                cn: half,
+                voiced_cn: half,
+                voiced_original: half,
+            }
+        );
+        assert!(!counts.is_story_person());
     }
 }

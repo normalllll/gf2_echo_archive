@@ -14,7 +14,7 @@ use crate::{
     characters::{CharacterOption, load_character_options},
     i18n::Language,
     roster::{
-        self, AssetRef, Inputs, Roster, STORY_PERSON_MIN_LINES, StoryLine,
+        self, AssetRef, Inputs, Roster, SpeakerLines, StoryLine,
         avatar::{self, Method, Overrides},
         survey,
     },
@@ -232,6 +232,7 @@ pub fn build(inputs: RosterInputs) -> RosterData {
                     script: data.books[entry.book].book.clone(),
                     speaker: entry.name.clone(),
                     character_key: entry.character_key.clone(),
+                    voiced: entry.cn || entry.jp,
                 })
                 .collect()
         })
@@ -288,24 +289,22 @@ pub fn build(inputs: RosterInputs) -> RosterData {
         })
         .collect();
 
-    // Story persons: unmatched speakers with enough CN lines.
-    let mut by_name: HashMap<&str, (usize, Vec<usize>)> = HashMap::new();
+    // Story persons: unmatched speakers with enough CN or voiced lines.
+    let mut by_name: HashMap<&str, (SpeakerLines, Vec<usize>)> = HashMap::new();
     for &index in &roster.unassigned.story_lines {
         if let Some(name) = lines[index].speaker.as_deref() {
             let slot = by_name.entry(name).or_default();
-            if lines[index].is_cn() {
-                slot.0 += 1;
-            }
+            slot.0.add(&lines[index]);
             slot.1.push(index);
         }
     }
-    let mut persons: Vec<(&str, usize, Vec<usize>)> = Vec::new();
+    let mut persons: Vec<(&str, SpeakerLines, Vec<usize>)> = Vec::new();
     // Lines of everyone too minor for an entry stay under the unassigned entry.
     let mut minor_lines: Vec<usize> = Vec::new();
     let mut minor_speakers: Vec<String> = Vec::new();
-    for (name, (cn, list)) in by_name {
-        if cn >= STORY_PERSON_MIN_LINES {
-            persons.push((name, cn, list));
+    for (name, (counts, list)) in by_name {
+        if counts.is_story_person() {
+            persons.push((name, counts, list));
         } else {
             minor_lines.extend(list);
             minor_speakers.push(name.to_owned());
@@ -313,7 +312,8 @@ pub fn build(inputs: RosterInputs) -> RosterData {
     }
     order(&mut minor_lines);
     minor_speakers.sort();
-    persons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let rank = |c: &SpeakerLines| (c.cn, c.voiced_cn.max(c.voiced_original));
+    persons.sort_by(|a, b| rank(&b.1).cmp(&rank(&a.1)).then(a.0.cmp(b.0)));
     for (name, _, mut list) in persons {
         order(&mut list);
         entries.push(CharEntry {
