@@ -204,6 +204,13 @@ pub fn export_filtered(
             "The audio scan results are missing"
         ))?;
         let character = matches!(selection, Selection::Character { .. });
+        let commander = matches!(
+            selection,
+            Selection::Character {
+                commander: true,
+                ..
+            }
+        );
         // Character exports decode into a temporary folder removed on every
         // exit path; only the WAVs of the kept lines are copied out.
         let temporary = character
@@ -220,7 +227,7 @@ pub fn export_filtered(
             bail!(tr!("导出已停止", "The export was stopped"));
         }
         if character {
-            copy_character_voices(&mut linked, &directory)?;
+            copy_character_voices(&mut linked, &directory, commander)?;
         }
         let wavs: Vec<&str> = linked
             .lines
@@ -558,16 +565,26 @@ fn clone_item(item: &AudioIndexFile) -> AudioIndexFile {
     }
 }
 
-/// `voice/<language>/<script>_<row>_<cue>.wav` under a character's folder.
+/// Commander voice folders under `voice/<language>/`, by voice variant.
+const COMMANDER_FOLDERS: [(&str, &str); 2] = [("default", "male"), ("alternate", "female")];
+
+/// `voice/<language>/[<gender>/]<script>_<row>_<cue>.wav` under a character's
+/// folder; the gender folder only for the commander.
 fn character_voice_path(
     directory: &Path,
     script: &str,
     row: i64,
-    language: &str,
+    voice: (&str, &str),
     cue: &str,
+    commander: bool,
 ) -> PathBuf {
+    let (language, variant) = voice;
     let script = script.strip_suffix(".book").unwrap_or(script);
-    directory.join("voice").join(language).join(format!(
+    let mut folder = directory.join("voice").join(language);
+    if commander && let Some((_, gender)) = COMMANDER_FOLDERS.iter().find(|(v, _)| *v == variant) {
+        folder.push(gender);
+    }
+    folder.join(format!(
         "{}_{row}_{}.wav",
         safe_name(script),
         safe_name(cue)
@@ -577,7 +594,7 @@ fn character_voice_path(
 /// Copies the WAVs of the kept lines into the character's `voice` folder,
 /// repoints the lines at the copies and removes WAVs left there by earlier
 /// exports of a different scope.
-fn copy_character_voices(linked: &mut Linked, directory: &Path) -> Result<()> {
+fn copy_character_voices(linked: &mut Linked, directory: &Path, commander: bool) -> Result<()> {
     let mut kept: BTreeSet<PathBuf> = BTreeSet::new();
     for line in &mut linked.lines {
         let (script, row) = (line.identity.script.clone(), line.identity.row);
@@ -585,7 +602,14 @@ fn copy_character_voices(linked: &mut Linked, directory: &Path) -> Result<()> {
             let (Some(wav), Some(cue)) = (&voice.wav, &voice.cue) else {
                 continue;
             };
-            let target = character_voice_path(directory, &script, row, voice.language, cue);
+            let target = character_voice_path(
+                directory,
+                &script,
+                row,
+                (voice.language, voice.variant),
+                cue,
+                commander,
+            );
             if kept.insert(target.clone()) {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
@@ -596,8 +620,16 @@ fn copy_character_voices(linked: &mut Linked, directory: &Path) -> Result<()> {
             voice.wav = Some(std::path::absolute(&target)?.display().to_string());
         }
     }
-    for language in ["CN", "JP"] {
-        let Ok(entries) = fs::read_dir(directory.join("voice").join(language)) else {
+    let folders = [
+        PathBuf::new(),
+        PathBuf::from(COMMANDER_FOLDERS[0].1),
+        PathBuf::from(COMMANDER_FOLDERS[1].1),
+    ];
+    for (language, folder) in ["CN", "JP"]
+        .into_iter()
+        .flat_map(|language| folders.iter().map(move |folder| (language, folder)))
+    {
+        let Ok(entries) = fs::read_dir(directory.join("voice").join(language).join(folder)) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -711,11 +743,43 @@ mod tests {
     #[test]
     fn character_voices_are_named_by_script_row_and_cue() {
         assert_eq!(
-            character_voice_path(Path::new("out"), "CN_M01013.book", 101, "JP", "VO/Main_01"),
+            character_voice_path(
+                Path::new("out"),
+                "CN_M01013.book",
+                101,
+                ("JP", "alternate"),
+                "VO/Main_01",
+                false
+            ),
             Path::new("out")
                 .join("voice")
                 .join("JP")
                 .join("CN_M01013_101_VO_Main_01.wav")
+        );
+    }
+
+    #[test]
+    fn commander_voices_are_split_by_gender() {
+        let path = |variant, cue| {
+            character_voice_path(
+                Path::new("out"),
+                "M20001.book",
+                7,
+                ("CN", variant),
+                cue,
+                true,
+            )
+        };
+        let voice = Path::new("out").join("voice").join("CN");
+        assert_eq!(
+            path("default", "VOI_Suomi_01_0001"),
+            voice.join("male").join("M20001_7_VOI_Suomi_01_0001.wav")
+        );
+        assert_eq!(
+            path("alternate", "female_VOI_Suomi_01_0001"),
+            voice
+                .join("female")
+                .join("M20001_7_female_VOI_Suomi_01_0001.wav")
         );
     }
 

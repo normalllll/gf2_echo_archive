@@ -25,7 +25,7 @@ use crate::{
     settings::StoryScope,
     story::{
         Selection,
-        link::{Line, Linked},
+        link::{Line, Linked, Voice},
     },
 };
 use gpui::{
@@ -1277,6 +1277,7 @@ impl EchoArchive {
                 .iter()
                 .map(|&book| data.books[book].book.clone())
                 .collect(),
+            commander: entry.kind == CharKind::Commander,
         };
         self.open_export(
             ExportPanel {
@@ -2265,10 +2266,24 @@ fn portrait_label(name: &str, resource: &str) -> String {
 }
 
 /// (label, `bank / cue`) rows of a line's voices, default variants first.
+/// An alternate voice is listed only when it differs from the default one of
+/// its language: an empty alternate column falls back to the default voice.
 fn voice_lines(line: &Line) -> Vec<(String, String)> {
+    let same_as_default = |alternate: &Voice| {
+        line.voices.iter().any(|voice| {
+            voice.variant == "default"
+                && voice.language == alternate.language
+                && voice.audio_id == alternate.audio_id
+        })
+    };
     let mut rows: Vec<(String, String)> = Vec::new();
     for variant in ["default", "alternate"] {
-        for voice in line.voices.iter().filter(|v| v.variant == variant) {
+        for voice in line
+            .voices
+            .iter()
+            .filter(|v| v.variant == variant)
+            .filter(|v| variant == "default" || !same_as_default(v))
+        {
             let label = if variant == "default" {
                 voice.language.to_owned()
             } else {
@@ -2341,6 +2356,70 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn voice(language: &'static str, variant: &'static str, id: &str, cue: &str) -> Voice {
+        Voice {
+            language,
+            variant,
+            column: "Voice",
+            audio_id: id.into(),
+            bank: Some("VO_Chapter_22_EP3".into()),
+            cue: Some(cue.into()),
+            wav: None,
+            decoder_warning: None,
+            sample_rate: None,
+            channels: None,
+            samples: None,
+        }
+    }
+
+    fn voiced_line(voices: Vec<Voice>) -> Line {
+        Line {
+            identity: crate::story::link::Identity {
+                script: "M22003.book".into(),
+                sheet: String::new(),
+                row: 1,
+                source_bundle: String::new(),
+                source_offset: 0,
+                source_path_id: 0,
+            },
+            sequence: 1,
+            speaker_id: None,
+            speaker: None,
+            speaker_alt: None,
+            content_id: String::new(),
+            text: None,
+            text_alt: None,
+            voices,
+            raw_cells: crate::story::link::Cells::default(),
+        }
+    }
+
+    #[test]
+    fn alternate_voices_are_listed_only_when_they_differ() {
+        let same = voiced_line(vec![
+            voice("CN", "default", "1", "VO_0679"),
+            voice("JP", "default", "1", "VO_0679"),
+            voice("CN", "alternate", "1", "VO_0679"),
+            voice("JP", "alternate", "1", "VO_0679"),
+        ]);
+        let labels: Vec<String> = voice_lines(&same).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(labels, ["CN", "JP"]);
+        let commander = voiced_line(vec![
+            voice("CN", "default", "1", "VO_0096"),
+            voice("CN", "alternate", "2", "Female_VO_0096"),
+        ]);
+        assert_eq!(
+            voice_lines(&commander),
+            [
+                ("CN".to_owned(), "VO_Chapter_22_EP3 / VO_0096".to_owned()),
+                (
+                    "CN备".to_owned(),
+                    "VO_Chapter_22_EP3 / Female_VO_0096".to_owned()
+                ),
+            ]
+        );
     }
 
     #[test]

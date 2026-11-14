@@ -416,6 +416,10 @@ pub enum Selection {
         name: String,
         /// Books (`<script>.book`) to link before filtering.
         books: Vec<String>,
+        /// The commander's lines: the default voice slot is the male
+        /// commander, the alternate slot the female one, and each goes into
+        /// its own folder.
+        commander: bool,
     },
 }
 

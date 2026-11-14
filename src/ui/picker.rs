@@ -211,7 +211,7 @@ impl EchoArchive {
             ));
             sections.extend(self.picker_group(
                 tr!("剧情人物", "Story characters").to_owned(),
-                &of_kind(CharKind::StoryPerson),
+                &[of_kind(CharKind::Commander), of_kind(CharKind::StoryPerson)].concat(),
                 tile,
                 cx,
             ));

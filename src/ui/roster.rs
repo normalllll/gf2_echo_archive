@@ -16,6 +16,7 @@ use crate::{
     roster::{
         self, AssetRef, Inputs, Roster, SpeakerLines, StoryLine,
         avatar::{self, Method, Overrides},
+        speakers::{COMMANDER_SPEAKERS, PLAYER_PLACEHOLDERS},
         survey,
     },
     story::CachePolicy,
@@ -34,6 +35,8 @@ pub enum CharKind {
     Other,
     /// Story speaker without a character (story lines only).
     StoryPerson,
+    /// The player character: the player-name placeholders and `指挥官`.
+    Commander,
     /// Resources no character claims.
     Unassigned,
 }
@@ -143,6 +146,13 @@ impl CharEntry {
             parts.push(tr!("别名 {}", "Aliases {}", aliases.join(tr!("、", ", "))));
         }
         match self.kind {
+            CharKind::Commander => parts.push(
+                tr!(
+                    "玩家角色 · 男女语音分开导出",
+                    "Player character · male and female voices exported apart"
+                )
+                .to_owned(),
+            ),
             CharKind::StoryPerson => parts.push(
                 tr!(
                     "剧情人物 · 只有剧情台词",
@@ -329,6 +339,38 @@ pub fn build(inputs: RosterInputs) -> RosterData {
             lines: list,
             speaker_names: vec![name.to_owned()],
             english_name: None,
+        });
+    }
+    let commander_names: Vec<String> = PLAYER_PLACEHOLDERS
+        .iter()
+        .chain(&COMMANDER_SPEAKERS)
+        .map(|name| (*name).to_owned())
+        .collect();
+    let mut commander_lines: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.speaker
+                .as_ref()
+                .is_some_and(|speaker| commander_names.contains(speaker))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if !commander_lines.is_empty() {
+        order(&mut commander_lines);
+        entries.push(CharEntry {
+            key: COMMANDER_SPEAKERS[0].to_owned(),
+            name: COMMANDER_SPEAKERS[0].to_owned(),
+            resource: None,
+            aliases: Vec::new(),
+            speaker_aliases: Vec::new(),
+            kind: CharKind::Commander,
+            voice: Vec::new(),
+            portraits: Vec::new(),
+            live2d: Vec::new(),
+            lines: commander_lines,
+            speaker_names: commander_names,
+            english_name: Some("Commander".to_owned()),
         });
     }
     let unassigned = &roster.unassigned;
