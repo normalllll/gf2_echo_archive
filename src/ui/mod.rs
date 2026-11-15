@@ -7,9 +7,12 @@ mod character;
 mod ellipsis;
 mod export;
 mod live2d;
+mod pack_browser;
+pub(crate) mod pack_selection;
 mod parse;
 mod parse_record;
 mod picker;
+mod player_bar;
 mod portrait;
 mod roster;
 mod settings_page;
@@ -39,6 +42,7 @@ use gpui_component::{
     Root, TitleBar,
     input::{InputEvent, InputState},
 };
+use player_bar::{PlayerBar, PlayerEvent};
 use sounds::SoundsView;
 use state::{AppState, LogFilter, LogLevel};
 use std::collections::HashMap;
@@ -94,12 +98,85 @@ pub fn run() {
                 cx.open_window(options, |window, cx| {
                     window.set_window_title(&window_title());
                     let view = cx.new(|cx| EchoArchive::new(window, cx));
-                    cx.new(|cx| Root::new(view, window, cx))
+                    let player = view.read(cx).player.clone();
+                    let keys = cx.intercept_keystrokes({
+                        let app = view.downgrade();
+                        move |event, window, cx| {
+                            let handled = app
+                                .update(cx, |app, cx| app.global_key(&event.keystroke, window, cx));
+                            if handled.unwrap_or(false) {
+                                cx.stop_propagation();
+                            }
+                        }
+                    });
+                    let shell = cx.new(|_| Shell {
+                        app: view,
+                        player,
+                        _keys: keys,
+                    });
+                    cx.new(|cx| Root::new(shell, window, cx))
                 })?;
                 Ok::<_, anyhow::Error>(())
             })
             .detach();
         });
+}
+
+/// The window content: the app above the player bar. The player bar asks for
+/// a frame on every frame while it plays, and gpui re-renders every ancestor
+/// of a notified view, so the bar is a sibling of the app rather than its
+/// child, and the app is a cached view that renders only when notified.
+struct Shell {
+    app: Entity<EchoArchive>,
+    player: Entity<PlayerBar>,
+    /// The app-wide keys. Without focus a key reaches only the window's root
+    /// node (the component library's root, outside this app), so they are
+    /// taken before dispatch instead of from an element's key listener.
+    _keys: Subscription,
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(BG_APP))
+            .child(
+                self.app
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().flex_1().min_h_0().w_full()),
+            )
+            .child(self.player.clone())
+    }
+}
+
+impl EchoArchive {
+    /// Escape, Ctrl+K and the player keys, before the key is dispatched. Returns
+    /// whether the key was used.
+    fn global_key(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if keystroke.key == "escape" {
+            if self.export.is_some() {
+                self.close_export(cx);
+            } else if self.picker_open {
+                self.close_picker(cx);
+            }
+            false
+        } else if keystroke.key == "k" && keystroke.modifiers.control && self.parsed() {
+            self.open_picker(window, cx);
+            true
+        } else {
+            !keystroke.modifiers.modified()
+                && self.export.is_none()
+                && !self.picker_open
+                && self.player_key(&keystroke.key, window, cx)
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +237,13 @@ pub struct EchoArchive {
     log_rows: Rc<Vec<(LogLevel, SharedString)>>,
     log_rows_key: Option<(usize, usize, LogFilter)>,
     listener: Option<Task<()>>,
+    player: Entity<PlayerBar>,
+    /// Sources handed to playlists, rebuilt when a scan replaces them.
+    player_sources: Option<(usize, Arc<Vec<crate::catalog::SourceInfo>>)>,
+    /// Track listings and durations of the pack browsers.
+    pack_cache: pack_browser::PackCache,
+    /// The story line the player was last on, to notice when it moves.
+    followed_line: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -184,8 +268,25 @@ impl EchoArchive {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder_story_tab()));
         let picker_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder_picker()));
+        let player = cx.new(|cx| PlayerBar::new(settings.player.clone(), cx));
 
         let subscriptions = vec![
+            cx.subscribe(&player, |this, _, event, cx| match event {
+                PlayerEvent::Changed => {
+                    this.follow_story_line(cx);
+                    cx.notify();
+                }
+                PlayerEvent::SettingsChanged(player) => {
+                    this.settings.player = player.clone();
+                    this.save_settings();
+                }
+                PlayerEvent::Reveal(player_bar::Reveal::Track(origin)) => {
+                    this.reveal_track(origin.clone(), cx);
+                }
+                PlayerEvent::Reveal(player_bar::Reveal::Story(position)) => {
+                    this.reveal_story_line(*position, cx);
+                }
+            }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 if this.settings.theme == ThemeChoice::System {
                     this.apply_theme(window, cx);
@@ -235,9 +336,7 @@ impl EchoArchive {
             cx.subscribe_in(&sounds_search, window, |this, input, event, _, cx| {
                 if let InputEvent::Change = event {
                     this.sounds.query = input.read(cx).value().to_string();
-                    this.sounds
-                        .scroll
-                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    this.sounds.browser.scroll_to_top();
                     cx.notify();
                 }
             }),
@@ -287,6 +386,10 @@ impl EchoArchive {
             log_rows: Rc::new(Vec::new()),
             log_rows_key: None,
             listener: None,
+            player,
+            player_sources: None,
+            pack_cache: Default::default(),
+            followed_line: None,
             _subscriptions: subscriptions,
         };
         this.start_startup_check(cx);
@@ -887,18 +990,6 @@ impl Render for EchoArchive {
             .text_color(hsla(TEXT))
             .font_family(FONT_FAMILY)
             .text_size(px(13.))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                let keystroke = &event.keystroke;
-                if keystroke.key == "escape" {
-                    if this.export.is_some() {
-                        this.close_export(cx);
-                    } else if this.picker_open {
-                        this.close_picker(cx);
-                    }
-                } else if keystroke.key == "k" && keystroke.modifiers.control && this.parsed() {
-                    this.open_picker(window, cx);
-                }
-            }))
             .child(self.render_title_bar(cx))
             .child(
                 div()

@@ -22,6 +22,8 @@ use std::{
 const PC_KEY: u64 = 7152097263845921;
 const ANDROID_KEY: u64 = 8930254087621254;
 const WAV_HEADER_BYTES: usize = 44;
+/// Bytes read for a header-only duration; HCA headers are far smaller.
+const DURATION_HEADER_BYTES: u64 = 0x1000;
 
 pub struct PackStream {
     /// 1-based position in the pack.
@@ -246,9 +248,66 @@ fn is_hca(magic: &[u8]) -> bool {
         && magic[3] & 0x7F == 0
 }
 
+/// One stream decoded to interleaved samples.
+pub struct DecodedSamples {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub channels: u32,
+    /// Sample frames, as written to a WAV file.
+    pub frames: u64,
+    pub key: Option<u64>,
+    pub key_confirmed: bool,
+    /// Frames that could not be decoded and are silent.
+    pub failed_frames: usize,
+}
+
 impl Pack {
     /// Decodes one stream to a complete WAV file. `position` is 0-based.
     pub fn decode(&self, position: usize) -> Result<DecodedStream> {
+        let decoded = self.decode_samples(position)?;
+        Ok(DecodedStream {
+            samples: decoded.frames,
+            wav: wav_file(&decoded.samples, decoded.sample_rate, decoded.channels),
+            sample_rate: decoded.sample_rate,
+            channels: decoded.channels,
+            key: decoded.key,
+            key_confirmed: decoded.key_confirmed,
+            failed_frames: decoded.failed_frames,
+        })
+    }
+
+    /// A stream's length in seconds, read from its header alone. `position` is
+    /// 0-based.
+    pub fn duration(&self, position: usize) -> Result<f64> {
+        let entry = *self
+            .entries
+            .get(position)
+            .with_context(|| tr!("音轨 {} 不存在", "Track {} does not exist", position + 1))?;
+        let bytes = self
+            .source
+            .read(entry.offset, entry.size.min(DURATION_HEADER_BYTES))?;
+        let decoder = HcaDecoder::from_reader(Cursor::new(bytes.as_slice())).map_err(|error| {
+            anyhow::anyhow!(tr!(
+                "音轨 {} 表头无效：{error}",
+                "Track {} has an invalid header: {error}",
+                position + 1,
+                error = error
+            ))
+        })?;
+        let info = decoder.info();
+        ensure!(
+            info.sampling_rate > 0,
+            tr!(
+                "音轨 {} 采样率无效",
+                "Track {} has an invalid sample rate",
+                position + 1
+            )
+        );
+        Ok(sample_count(info, entry.size) as f64 / f64::from(info.sampling_rate))
+    }
+
+    /// Decodes one stream to interleaved f32 samples. `position` is 0-based.
+    pub fn decode_samples(&self, position: usize) -> Result<DecodedSamples> {
         let entry = *self
             .entries
             .get(position)
@@ -278,9 +337,9 @@ impl Pack {
         let (samples, failed_frames) =
             decode_frames(&bytes, &info, key, self.subkey, frames, sample_frames)
                 .map_err(describe)?;
-        Ok(DecodedStream {
-            samples: sample_frames,
-            wav: wav_file(&samples, info.sampling_rate, channels),
+        Ok(DecodedSamples {
+            samples,
+            frames: sample_frames,
             sample_rate: info.sampling_rate,
             channels,
             key,
@@ -553,6 +612,27 @@ mod tests {
                 .all(|sample| *sample == 0.0)
         );
         assert!(damaged[start + 2048..].iter().any(|sample| *sample != 0.0));
+    }
+
+    #[test]
+    fn header_duration_matches_the_decoded_length() {
+        // Long enough that the entry is far bigger than the header read.
+        let (bytes, _) = encoded_tone(200);
+        let size = bytes.len() as u64;
+        assert!(size > DURATION_HEADER_BYTES);
+        let pack = Pack {
+            streams: vec![PackStream {
+                index: 1,
+                cue_name: None,
+            }],
+            source: Source::Memory(bytes),
+            entries: vec![Entry { offset: 0, size }],
+            subkey: 0,
+        };
+        let decoded = pack.decode_samples(0).unwrap();
+        let expected = decoded.frames as f64 / f64::from(decoded.sample_rate);
+        assert!((pack.duration(0).unwrap() - expected).abs() < 1e-9);
+        assert!(pack.duration(1).is_err());
     }
 
     #[test]

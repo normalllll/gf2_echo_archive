@@ -6,24 +6,21 @@ use super::{
     character::{LangFilter, page_padding},
     export::{ExportKind, ExportPanel},
     fmt_count,
+    pack_browser::{
+        BrowserInput, BrowserPack, BrowserPage, BrowserSection, PackBrowserState, TrackOrigin,
+        selection_label, selection_text,
+    },
+    pack_selection::Selections,
     state::RowStatus,
     theme::*,
-    widgets::{
-        action_bar, check_glyph, chip, empty_state, ghost_button, mono_note, one_line,
-        primary_button, row_frame, search_field, selected_label,
-    },
+    widgets::{action_bar, chip, empty_state, ghost_button, primary_button, search_field},
 };
 use crate::catalog::{Category, Language, SourceInfo};
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle,
-    Window, div, prelude::FluentBuilder, px, uniform_list,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_component::scroll::ScrollableElement;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SoundFilter {
@@ -69,8 +66,8 @@ pub struct SoundsView {
     pub filter: SoundFilter,
     pub query: String,
     pub lang: LangFilter,
-    pub selected: BTreeSet<String>,
-    pub scroll: UniformListScrollHandle,
+    pub selected: Selections,
+    pub browser: PackBrowserState,
 }
 
 impl Default for SoundsView {
@@ -79,8 +76,8 @@ impl Default for SoundsView {
             filter: SoundFilter::Music,
             query: String::new(),
             lang: LangFilter::All,
-            selected: BTreeSet::new(),
-            scroll: UniformListScrollHandle::new(),
+            selected: Selections::default(),
+            browser: PackBrowserState::default(),
         }
     }
 }
@@ -202,6 +199,42 @@ impl EchoArchive {
             .copied()
     }
 
+    /// The packs of the current filter and language, whatever the search.
+    fn sound_packs(&self, query: &str) -> Vec<BrowserPack> {
+        let view = &self.sounds;
+        sound_rows(
+            &self.state.sources,
+            view.filter,
+            &self.unassigned_voice(),
+            "",
+            view.lang,
+        )
+        .into_iter()
+        .map(|row| {
+            let files = if row.sources.len() == 1 {
+                tr!("{} 个文件 · {}", "{} file · {}", 1, format_size(row.bytes))
+            } else {
+                tr!(
+                    "{} 个文件 · {}",
+                    "{} files · {}",
+                    row.sources.len(),
+                    format_size(row.bytes)
+                )
+            };
+            BrowserPack {
+                status: self.sound_status(&row),
+                name_matches: query.is_empty() || row.key.to_lowercase().contains(query),
+                title: row.key.clone(),
+                note: files,
+                key: row.key,
+                languages: row.languages,
+                packaging: row.packaging,
+                sources: row.sources,
+            }
+        })
+        .collect()
+    }
+
     pub(super) fn render_sounds(
         &mut self,
         window: &mut Window,
@@ -212,15 +245,8 @@ impl EchoArchive {
         }
         let main_width = f32::from(window.viewport_size().width) - self.nav_width(window);
         let pad = page_padding(main_width);
-        let view = &self.sounds;
-        let (filter, lang) = (view.filter, view.lang);
-        let rows = Rc::new(sound_rows(
-            &self.state.sources,
-            filter,
-            &self.unassigned_voice(),
-            &view.query,
-            lang,
-        ));
+        let (filter, lang) = (self.sounds.filter, self.sounds.lang);
+        let query = self.sounds.query.trim().to_lowercase();
         let chips: Vec<AnyElement> = SoundFilter::ALL
             .into_iter()
             .map(|option| {
@@ -238,9 +264,11 @@ impl EchoArchive {
                         .child(fmt_count(count)),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.sounds.filter = option;
-                    this.sounds.selected.clear();
-                    this.sounds.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    if this.sounds.filter != option {
+                        this.sounds.filter = option;
+                        this.sounds.selected.clear();
+                        this.sounds.browser.reset();
+                    }
                     cx.notify();
                 }))
                 .into_any_element()
@@ -283,42 +311,37 @@ impl EchoArchive {
                     .child(search_field(&self.sounds_search, 34., cx).w(px(280.)))
                     .child(div().flex().gap(px(4.)).children(languages)),
             );
-        let list: AnyElement = if rows.is_empty() {
-            empty_state(tr!(
-                "没有符合筛选条件的音频包。",
-                "No audio packs match the filter."
-            ))
-        } else {
-            let items = rows.clone();
-            div()
-                .id("sound-list-area")
-                .size_full()
-                .relative()
-                .child(
-                    uniform_list(
-                        "sound-rows",
-                        rows.len(),
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|index| this.render_sound_row(&items[index], pad, cx))
-                                .collect()
-                        }),
-                    )
-                    .track_scroll(&self.sounds.scroll)
-                    .size_full()
-                    .pb(px(90.)),
-                )
-                .vertical_scrollbar(&self.sounds.scroll)
-                .into_any_element()
-        };
-        let selected = self.sounds.selected.len();
-        let bar = (selected > 0).then(|| {
+        let packs = self.sound_packs(&query);
+        let list = self.render_pack_browser(
+            BrowserInput {
+                page: BrowserPage::Sounds,
+                sections: vec![BrowserSection { title: None, packs }],
+                query,
+                lang,
+                origin_label: filter.label().to_owned(),
+                origin: TrackOrigin {
+                    page: BrowserPage::Sounds,
+                    character: None,
+                    filter: Some(filter),
+                    pack: String::new(),
+                    track: String::new(),
+                },
+                pack_height: ROW_HEIGHT,
+                pad,
+                empty: tr!(
+                    "没有符合筛选条件的音频包。",
+                    "No audio packs match the filter."
+                ),
+            },
+            cx,
+        );
+        let bar = (!self.sounds.selected.is_empty()).then(|| {
             action_bar(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(16.))
-                    .child(selected_label(selected, tr!("个音频包", "audio packs")))
+                    .child(selection_label(&self.sounds.selected))
                     .child(
                         div()
                             .text_size(px(SIZE_CONTROL))
@@ -350,114 +373,24 @@ impl EchoArchive {
             .into_any_element()
     }
 
-    fn render_sound_row(&self, row: &SoundRow, pad: f32, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.sounds.selected.contains(&row.key);
-        let key = row.key.clone();
-        let status = self.sound_status(row);
-        let status_color = match status {
-            Some(RowStatus::Done | RowStatus::Reused) => SUCCESS_TEXT,
-            Some(RowStatus::Failed) => DANGER,
-            Some(RowStatus::Warning(_)) => WARNING,
-            _ => TEXT_MUTED,
-        };
-        div()
-            .px(px(pad))
-            .child(
-                row_frame(
-                    SharedString::from(format!("sound-{key}")),
-                    selected,
-                    ROW_HEIGHT,
-                )
-                .child(check_glyph(selected).when(!selected, |this| this.opacity(0.7)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .text_size(px(SIZE_ROW_TITLE))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .child(one_line(row.key.clone())),
-                        )
-                        .child(mono_note(if row.sources.len() == 1 {
-                            tr!("{} 个文件 · {}", "{} file · {}", 1, format_size(row.bytes))
-                        } else {
-                            tr!(
-                                "{} 个文件 · {}",
-                                "{} files · {}",
-                                row.sources.len(),
-                                format_size(row.bytes)
-                            )
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(SIZE_CONTROL))
-                        .text_color(hsla(TEXT_MUTED))
-                        .child(row.languages.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(96.))
-                        .flex_shrink_0()
-                        .text_size(px(SIZE_CONTROL))
-                        .text_color(hsla(TEXT_FAINT))
-                        .child(row.packaging.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(132.))
-                        .flex_shrink_0()
-                        .flex()
-                        .justify_end()
-                        .text_size(px(SIZE_CONTROL))
-                        .text_color(hsla(status_color))
-                        .children(status.map(|status| status.label())),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let selected = &mut this.sounds.selected;
-                    if !selected.remove(&key) {
-                        selected.insert(key.clone());
-                    }
-                    cx.notify();
-                })),
-            )
-            .into_any_element()
-    }
-
     fn open_sound_export(&mut self, cx: &mut Context<Self>) {
         let lang = self.sounds.lang;
-        let selected = &self.sounds.selected;
         let filter = self.sounds.filter;
-        let unassigned = self.unassigned_voice();
-        let sources: Vec<SourceInfo> =
-            sound_rows(&self.state.sources, filter, &unassigned, "", lang)
-                .into_iter()
-                .filter(|row| selected.contains(&row.key))
-                .flat_map(|row| row.sources)
-                .map(|index| self.state.sources[index].clone())
-                .filter(|source| lang.accepts(source.language))
-                .collect();
-        let count = selected.len();
+        let packs = self.sound_packs("");
+        let (sources, tracks) = self.browser_export(&packs, &self.sounds.selected, lang);
+        let title = tr!(
+            "导出 {}",
+            "Export {}",
+            selection_text(&self.sounds.selected)
+        );
         self.open_export(
             ExportPanel {
                 kind: ExportKind::Audio {
                     sources,
+                    tracks,
                     character: None,
                 },
-                title: tr!(
-                    "导出 {} 个音频包",
-                    "Export {} audio packs",
-                    fmt_count(count)
-                ),
+                title,
                 subtitle: format!("{} · {}", filter.label(), lang.label()),
                 destination: if filter == SoundFilter::UnassignedVoice {
                     Vec::new()

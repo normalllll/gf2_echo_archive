@@ -7,7 +7,7 @@ use super::{live2d::Live2dData, portrait::PortraitData, story::StoryData};
 use crate::{
     catalog::{Category, SourceInfo, scan_resources},
     discovery::{auto_detect_game_directory, validate_directories},
-    extraction::{ExportTally, ExtractOptions, WorkerMessage, run_extraction},
+    extraction::{ExportTally, ExtractOptions, TrackChoice, WorkerMessage, run_extraction},
     settings::Settings,
     story::{
         CachePolicy, IndexProgress, Selection,
@@ -244,6 +244,8 @@ pub enum RowStatus {
     Queued,
     Decoding,
     Done,
+    /// Only some tracks were exported: how many.
+    Tracks(usize),
     Reused,
     Warning(usize),
     Failed,
@@ -263,6 +265,12 @@ impl RowStatus {
                 count = count
             ),
             Self::Failed => tr!("导出失败", "Export failed").to_owned(),
+            Self::Tracks(1) => tr!("已导出 1 条音轨", "Exported 1 track").to_owned(),
+            Self::Tracks(count) => tr!(
+                "已导出 {count} 条音轨",
+                "Exported {count} tracks",
+                count = count
+            ),
             Self::NotRun => tr!("未执行", "Not run").to_owned(),
         }
     }
@@ -300,6 +308,8 @@ pub struct AppState {
     pub cancel: Arc<AtomicBool>,
     pub tasks: Vec<TaskRecord>,
     export_batch: Vec<PathBuf>,
+    /// Sources of the running export that export only some of their tracks.
+    export_partial: std::collections::HashSet<PathBuf>,
     pub row_status: HashMap<PathBuf, RowStatus>,
     pub story: Option<Arc<StoryData>>,
     /// Game directory the loaded story index belongs to.
@@ -376,6 +386,7 @@ impl AppState {
             cancel: Arc::new(AtomicBool::new(false)),
             tasks: Vec::new(),
             export_batch: Vec::new(),
+            export_partial: Default::default(),
             row_status: HashMap::new(),
             story: None,
             story_root: None,
@@ -667,6 +678,7 @@ impl AppState {
     pub fn start_audio_export(
         &mut self,
         sources: Vec<SourceInfo>,
+        tracks: TrackChoice,
         character: Option<String>,
     ) -> Option<Receiver<WorkerMessage>> {
         if self.running {
@@ -740,6 +752,7 @@ impl AppState {
         self.running = true;
         self.progress = 0.0;
         self.progress_label.clear();
+        self.export_partial = tracks.keys().cloned().collect();
         self.export_batch = batches
             .iter()
             .flat_map(|(list, _)| list.iter().map(|source| source.path.clone()))
@@ -767,7 +780,7 @@ impl AppState {
             failures: 0,
         });
         thread::spawn(move || {
-            run_batches(batches, output_directory, overwrite, cancel, sender);
+            run_batches(batches, output_directory, overwrite, tracks, cancel, sender);
         });
         Some(receiver)
     }
@@ -815,12 +828,18 @@ impl AppState {
                 if let Some(path) = self.current_batch_path().cloned()
                     && !matches!(self.row_status.get(&path), Some(RowStatus::Warning(_)))
                 {
-                    let status = if reused {
-                        RowStatus::Reused
+                    let status = if self.export_partial.contains(&path) {
+                        // A partial export never stands for the whole pack.
+                        (wav_count > 0).then_some(RowStatus::Tracks(wav_count))
+                    } else if reused {
+                        Some(RowStatus::Reused)
                     } else {
-                        RowStatus::Done
+                        Some(RowStatus::Done)
                     };
-                    self.row_status.insert(path, status);
+                    match status {
+                        Some(status) => self.row_status.insert(path, status),
+                        None => self.row_status.remove(&path),
+                    };
                 }
                 let directory = directory.display();
                 self.push_log(LogEntry::success(if reused {
@@ -1372,6 +1391,7 @@ fn run_batches(
     batches: Vec<(Vec<SourceInfo>, Option<String>)>,
     output_directory: PathBuf,
     overwrite: bool,
+    tracks: TrackChoice,
     cancel: Arc<AtomicBool>,
     sender: mpsc::Sender<WorkerMessage>,
 ) {
@@ -1390,6 +1410,7 @@ fn run_batches(
             character_name,
             overwrite,
             cancel: cancel.clone(),
+            tracks: tracks.clone(),
         };
         let worker = thread::spawn(move || run_extraction(options, inner));
         for message in messages {
@@ -1741,7 +1762,11 @@ mod tests {
     fn refuses_export_without_disclaimer() {
         let mut state = state_with(&["BGM_Agent_Battle.awb"]);
         let sources = state.sources.clone();
-        assert!(state.start_audio_export(sources, None).is_none());
+        assert!(
+            state
+                .start_audio_export(sources, TrackChoice::new(), None)
+                .is_none()
+        );
         assert!(!state.running);
         assert!(
             state
@@ -1751,6 +1776,41 @@ mod tests {
                 .text
                 .contains("请阅读并同意使用声明")
         );
+    }
+
+    #[test]
+    fn a_partial_export_shows_the_track_count_not_exported() {
+        let mut state = state_with(&[]);
+        state.running = true;
+        state.tasks.push(TaskRecord {
+            kind: TaskKind::Export,
+            title: String::new(),
+            state: TaskState::Running,
+            done: 0,
+            total: 3,
+            current: None,
+            detail: String::new(),
+            decoder_warnings: 0,
+            failures: 0,
+        });
+        let paths: Vec<PathBuf> = ["a.awb", "b.awb", "c.awb"].map(PathBuf::from).into();
+        state.export_batch = paths.clone();
+        state.export_partial = [paths[0].clone(), paths[1].clone()].into();
+        let decoded = |wav_count| WorkerMessage::Decoded {
+            reused: false,
+            wav_count,
+            directory: PathBuf::from("x"),
+        };
+        state.handle(decoded(2));
+        state.handle(WorkerMessage::Progress { done: 1, total: 3 });
+        // A file that had none of the chosen tracks shows nothing.
+        state.handle(decoded(0));
+        state.handle(WorkerMessage::Progress { done: 2, total: 3 });
+        state.handle(decoded(5));
+        assert_eq!(state.row_status.get(&paths[0]), Some(&RowStatus::Tracks(2)));
+        assert_eq!(state.row_status.get(&paths[1]), None);
+        assert_eq!(state.row_status.get(&paths[2]), Some(&RowStatus::Done));
+        assert_eq!(RowStatus::Tracks(1).label(), "已导出 1 条音轨");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use super::{
     EchoArchive, Page,
     character::page_padding,
     export::{ExportKind, ExportPanel, ScopeChoice},
+    player_bar::line_voice_buttons,
     story::{StoryData, multi_line_text, single_line_text, tree_label, wrap_for_display},
     theme::*,
     widgets::{
@@ -40,6 +41,8 @@ pub struct ChapterView {
     pub list_for: Option<(usize, u32)>,
     /// Row to bring into view on the next render.
     pub reveal: Option<usize>,
+    /// Line the player moved to, shown on the next render if out of view.
+    pub follow: Option<usize>,
     pub dropdown: Option<PathLevel>,
     pub dropdown_scroll: UniformListScrollHandle,
     pub query: String,
@@ -57,6 +60,7 @@ impl Default for ChapterView {
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             list_for: None,
             reveal: None,
+            follow: None,
             dropdown: None,
             dropdown_scroll: UniformListScrollHandle::new(),
             query: String::new(),
@@ -69,7 +73,7 @@ impl Default for ChapterView {
 
 const COLUMN_MAX: f32 = 760.;
 const SPEAKER_WIDTH: f32 = 96.;
-const META_WIDTH: f32 = 72.;
+const META_WIDTH: f32 = 140.;
 const GAP: f32 = 20.;
 const DRAWER_WIDTH: f32 = 360.;
 const OPTION_ROW: f32 = 34.;
@@ -243,6 +247,12 @@ impl EchoArchive {
                 offset_in_item: px(0.),
             });
         }
+        // Keep the line the player moved to in view.
+        if let Some(position) = self.chapter.follow.take()
+            && let Some(index) = lines.iter().position(|line| *line == position)
+        {
+            super::player_bar::reveal_if_hidden(&self.chapter.list, index);
+        }
 
         let header = self.render_chapter_header(&data, book, main_width, cx);
         let rows = {
@@ -251,6 +261,8 @@ impl EchoArchive {
             let data = data.clone();
             let roster = self.roster.clone();
             let selected = self.chapter.selected;
+            let playing = self.playing_story(cx);
+            let book_lines = lines.clone();
             list(self.chapter.list.clone(), move |index, _, cx| {
                 let Some(&position) = lines.get(index) else {
                     return div()
@@ -272,12 +284,8 @@ impl EchoArchive {
                     .zip(roster.as_ref())
                     .map(|(&index, roster)| roster.entries[index].key.clone());
                 let is_selected = selected == Some(position);
-                let voices = match (entry.cn, entry.jp) {
-                    (true, true) => " · CN JP",
-                    (true, false) => " · CN",
-                    (false, true) => " · JP",
-                    (false, false) => "",
-                };
+                let voices =
+                    line_voice_buttons(position, (entry.cn, entry.jp), playing, &book_lines, &weak);
                 let speaker: AnyElement = match target {
                     Some(key) => {
                         let weak = weak.clone();
@@ -349,11 +357,19 @@ impl EchoArchive {
                             .child(
                                 div()
                                     .w(px(META_WIDTH))
+                                    .h(px(27.))
                                     .flex_shrink_0()
-                                    .text_size(px(SIZE_MONO))
-                                    .line_height(px(27.))
-                                    .text_color(hsla(TEXT_DIM))
-                                    .child(format!("{}{voices}", entry.row)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(SIZE_MONO))
+                                            .text_color(hsla(TEXT_DIM))
+                                            .child(entry.row.to_string()),
+                                    )
+                                    .children(voices),
                             )
                             .on_click(move |_, _, cx| {
                                 let _ = open.update(cx, move |this, cx| {

@@ -5,6 +5,12 @@
 use gpui::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
+fn filled(path: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="{path}"/></svg>"#
+    )
+}
+
 fn stroke(path: &str, width: &str) -> String {
     format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>"#
@@ -82,6 +88,27 @@ pub fn icon_svg(path: &str) -> Option<String> {
             "M12 22a10 10 0 1 0 0-20a10 10 0 0 0 0 20zM12 16v-4M12 8h.01",
             "2",
         ),
+        // Player controls.
+        "app/play.svg" => {
+            filled("M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z")
+        }
+        "app/pause.svg" => filled("M6 4h4v16H6zM14 4h4v16h-4z"),
+        "app/previous.svg" => filled(
+            "M5 4h2.5v16H5zM20 5v14a1 1 0 0 1-1.55.83L8.5 12.83a1 1 0 0 1 0-1.66l9.95-7A1 1 0 0 1 20 5z",
+        ),
+        "app/next.svg" => filled(
+            "M16.5 4H19v16h-2.5zM4 5v14a1 1 0 0 0 1.55.83l9.95-7a1 1 0 0 0 0-1.66l-9.95-7A1 1 0 0 0 4 5z",
+        ),
+        "app/volume.svg" => stroke(
+            "M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14",
+            "1.8",
+        ),
+        "app/volume-mute.svg" => stroke("M11 5 6 9H2v6h4l5 4zM22 9l-6 6M16 9l6 6", "1.8"),
+        "app/speaker.svg" => stroke(
+            "M6 2h12a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM12 18a4 4 0 1 0 0-8a4 4 0 0 0 0 8zM12 6h.01",
+            "1.8",
+        ),
+        "app/autoplay.svg" => stroke("M3 6h12M3 12h9M3 18h7M16 13v7l5-3.5z", "1.8"),
         _ => return None,
     };
     Some(svg)
@@ -147,6 +174,14 @@ const ICON_PATHS: &[&str] = &[
     "app/search.svg",
     "app/file.svg",
     "app/info.svg",
+    "app/play.svg",
+    "app/pause.svg",
+    "app/previous.svg",
+    "app/next.svg",
+    "app/volume.svg",
+    "app/volume-mute.svg",
+    "app/speaker.svg",
+    "app/autoplay.svg",
 ];
 
 #[cfg(test)]

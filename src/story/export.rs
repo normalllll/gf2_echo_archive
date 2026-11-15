@@ -476,6 +476,7 @@ fn attach_audio(
             character_name: None,
             overwrite: false,
             cancel: options.cancel.clone(),
+            tracks: Default::default(),
         };
         for source in &extract.sources {
             log(LogLine::step(tr!(
@@ -498,6 +499,7 @@ fn attach_audio(
                         character_name: None,
                         overwrite: false,
                         cancel: options.cancel.clone(),
+                        tracks: Default::default(),
                     },
                 ),
                 (None, None) => extract_source(source, &extract),

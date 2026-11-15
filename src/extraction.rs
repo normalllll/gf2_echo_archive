@@ -1,9 +1,10 @@
 use crate::catalog::{Category, Language, SourceInfo, SourceKind};
+use crate::ui::pack_selection::{occurrence_keys, occurrence_positions};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, hash_map::DefaultHasher},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::DefaultHasher},
     fs,
     hash::Hasher,
     io::Read,
@@ -22,7 +23,13 @@ pub struct ExtractOptions {
     pub character_name: Option<String>,
     pub overwrite: bool,
     pub cancel: Arc<AtomicBool>,
+    /// Chosen occurrence keys per source path. A source listed here exports
+    /// only those tracks; any other source exports in full.
+    pub tracks: TrackChoice,
 }
+
+/// Occurrence keys of the tracks to export, keyed by source path.
+pub type TrackChoice = HashMap<PathBuf, BTreeSet<String>>;
 
 pub enum WorkerMessage {
     Log(String),
@@ -136,6 +143,16 @@ pub fn run_extraction(options: ExtractOptions, sender: Sender<WorkerMessage>) {
     let mut total_wav = 0;
     let mut decoder_warnings = 0;
     let mut by_category = BTreeMap::new();
+    // A pack's chosen tracks may be spread over its files (CN and JP, AWB and
+    // ACB); a key is missing only when none of the files that could be read
+    // has it. Checked after the pack's last file.
+    let mut last_of_pack: HashMap<&str, usize> = HashMap::new();
+    for (index, source) in options.sources.iter().enumerate() {
+        if options.tracks.contains_key(&source.path) {
+            last_of_pack.insert(source.key.as_str(), index);
+        }
+    }
+    let mut missing_in_pack: HashMap<&str, BTreeSet<String>> = HashMap::new();
     for (index, source) in options.sources.iter().enumerate() {
         // Stop between complete banks; cancellation never publishes a partial bank.
         if options.cancel.load(Ordering::Relaxed) {
@@ -151,11 +168,21 @@ pub fn run_extraction(options: ExtractOptions, sender: Sender<WorkerMessage>) {
             source.kind.label(),
             source.key
         )));
+        let partial = options.tracks.contains_key(&source.path);
         match extract_source(source, &options) {
             Ok(result) => {
+                if partial {
+                    let missing = missing_in_pack
+                        .entry(source.key.as_str())
+                        .or_insert_with(|| result.missing.clone());
+                    missing.retain(|key| result.missing.contains(key));
+                }
+                // A file with none of the chosen tracks wrote nothing and is
+                // counted neither way.
+                let wrote_nothing = partial && result.wav_count == 0;
                 if result.reused {
                     skipped += 1;
-                } else {
+                } else if !wrote_nothing {
                     succeeded += 1;
                 }
                 total_wav += result.wav_count;
@@ -182,6 +209,21 @@ pub fn run_extraction(options: ExtractOptions, sender: Sender<WorkerMessage>) {
                 });
             }
         }
+        if last_of_pack.get(source.key.as_str()) == Some(&index)
+            && let Some(missing) = missing_in_pack.remove(source.key.as_str())
+            && !missing.is_empty()
+        {
+            failed += 1;
+            emit(WorkerMessage::DecodeFailed {
+                path: source.path.clone(),
+                error: tr!(
+                    "音频包 {} 中没有所选音轨：{}",
+                    "The audio pack {} has none of these chosen tracks: {}",
+                    source.key,
+                    missing.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            });
+        }
         emit(WorkerMessage::Progress {
             done: index + 1,
             total: options.sources.len(),
@@ -206,6 +248,8 @@ pub struct ExtractResult {
     pub wav_count: usize,
     pub reused: bool,
     pub decoder_warning_count: usize,
+    /// Chosen track keys this file does not have (partial exports only).
+    pub missing: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
@@ -306,10 +350,14 @@ pub fn existing_output(source: &SourceInfo, options: &ExtractOptions) -> Option<
         wav_count,
         reused: true,
         decoder_warning_count,
+        missing: BTreeSet::new(),
     })
 }
 
 pub fn extract_source(source: &SourceInfo, options: &ExtractOptions) -> Result<ExtractResult> {
+    if let Some(keys) = options.tracks.get(&source.path) {
+        return extract_tracks(source, options, keys);
+    }
     let stamp = SourceStamp::read(source)?;
     let directory = output_directory(source, options);
     if !options.overwrite
@@ -320,12 +368,13 @@ pub fn extract_source(source: &SourceInfo, options: &ExtractOptions) -> Result<E
             wav_count,
             reused: true,
             decoder_warning_count,
+            missing: BTreeSet::new(),
         });
     }
     fs::create_dir_all(&directory)?;
-    if !options.overwrite
-        && (directory.join(COMPLETION_FILE).exists() || !wav_files(&directory)?.is_empty())
-    {
+    // A manifest that no longer matches means the source changed or a run
+    // broke off; WAVs without one (a partial export) are simply replaced.
+    if !options.overwrite && directory.join(COMPLETION_FILE).exists() {
         bail!(tr!(
             "已有输出不完整或源文件已更新；请在导出面板选择“全部覆盖”后重试",
             "The existing output is incomplete or the source has changed; choose \"Overwrite all\" in the export panel and retry"
@@ -337,14 +386,7 @@ pub fn extract_source(source: &SourceInfo, options: &ExtractOptions) -> Result<E
         expected > 0,
         tr!("音频包没有音轨", "The audio pack has no tracks")
     );
-    remove_abandoned_stages(&options.output_directory);
-    // Keep staged paths short even when the final bank is nested deeply.
-    let stage = options.output_directory.join(format!(
-        "{STAGE_PREFIX}{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    ));
-    fs::create_dir(&stage)?;
+    let stage = create_stage(options)?;
     let result = (|| {
         let outputs: Vec<OutputFile> = (0..expected)
             .into_par_iter()
@@ -380,13 +422,14 @@ pub fn extract_source(source: &SourceInfo, options: &ExtractOptions) -> Result<E
             }
         }
         for file in files {
-            fs::rename(
-                &file,
-                directory.join(
-                    file.file_name()
-                        .context(tr!("WAV 文件名无效", "Invalid WAV file name"))?,
-                ),
-            )?;
+            let target = directory.join(
+                file.file_name()
+                    .context(tr!("WAV 文件名无效", "Invalid WAV file name"))?,
+            );
+            if target.exists() {
+                fs::remove_file(&target)?;
+            }
+            fs::rename(&file, target)?;
         }
         let manifest = serde_json::to_vec_pretty(&Completion {
             version: 4,
@@ -400,9 +443,28 @@ pub fn extract_source(source: &SourceInfo, options: &ExtractOptions) -> Result<E
             wav_count: expected,
             reused: false,
             decoder_warning_count: warning_count,
+            missing: BTreeSet::new(),
         })
     })();
-    let cleanup = fs::remove_dir_all(&stage);
+    finish_stage(&stage, result)
+}
+
+/// A fresh staging folder directly under the output directory.
+fn create_stage(options: &ExtractOptions) -> Result<PathBuf> {
+    remove_abandoned_stages(&options.output_directory);
+    // Keep staged paths short even when the final bank is nested deeply.
+    let stage = options.output_directory.join(format!(
+        "{STAGE_PREFIX}{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    fs::create_dir(&stage)?;
+    Ok(stage)
+}
+
+/// Removes the staging folder; a failed cleanup fails an otherwise good export.
+fn finish_stage(stage: &Path, result: Result<ExtractResult>) -> Result<ExtractResult> {
+    let cleanup = fs::remove_dir_all(stage);
     match (result, cleanup) {
         (Ok(result), Ok(())) => Ok(result),
         (Err(error), _) => Err(error),
@@ -411,6 +473,113 @@ pub fn extract_source(source: &SourceInfo, options: &ExtractOptions) -> Result<E
             "Cannot clean up the temporary export folder"
         )),
     }
+}
+
+/// Exports only the streams whose track key is one of `keys` into the pack's
+/// usual folder under their usual names. A partial output is never complete:
+/// no completion manifest is written, and an existing one neither counts as
+/// covering these tracks nor is changed. Other WAVs in the folder are left
+/// alone. Keys this file does not have are returned in `missing`; a file with
+/// none of them writes nothing.
+fn extract_tracks(
+    source: &SourceInfo,
+    options: &ExtractOptions,
+    keys: &BTreeSet<String>,
+) -> Result<ExtractResult> {
+    let stamp = SourceStamp::read(source)?;
+    let directory = output_directory(source, options);
+    let pack = crate::audio::read_pack(&source.path)?;
+    let chosen: Vec<usize> = occurrence_positions(&pack.streams, keys)
+        .into_iter()
+        .collect();
+    let present: BTreeSet<String> = occurrence_keys(&pack.streams)
+        .iter()
+        .map(|key| key.to_ascii_lowercase())
+        .collect();
+    let missing: BTreeSet<String> = keys
+        .iter()
+        .filter(|key| !present.contains(&key.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    if chosen.is_empty() {
+        return Ok(ExtractResult {
+            directory,
+            wav_count: 0,
+            reused: false,
+            decoder_warning_count: 0,
+            missing,
+        });
+    }
+    fs::create_dir_all(&directory)?;
+    let pending = pending_tracks(&pack, &chosen, &directory, options.overwrite);
+    if pending.is_empty() {
+        return Ok(ExtractResult {
+            directory,
+            wav_count: chosen.len(),
+            reused: true,
+            decoder_warning_count: 0,
+            missing,
+        });
+    }
+    let stage = create_stage(options)?;
+    let result = (|| {
+        let outputs: Vec<OutputFile> = pending
+            .par_iter()
+            .map(|position| decode_stream(&pack, *position, &stage))
+            .collect::<Result<_>>()?;
+        let warning_count = outputs.iter().filter(|file| file.decoder_warning).count();
+        let files = wav_files(&stage)?;
+        ensure!(
+            files.len() == pending.len(),
+            tr!(
+                "音轨数不完整：期望 {expected}，实际 {}",
+                "Incomplete tracks: expected {expected}, got {}",
+                files.len(),
+                expected = pending.len()
+            )
+        );
+        ensure!(
+            SourceStamp::read(source)? == stamp,
+            tr!(
+                "解码期间游戏资源发生变化，请重试",
+                "The game resources changed during decoding; please retry"
+            )
+        );
+        for output in &outputs {
+            let target = directory.join(&output.name);
+            if target.exists() {
+                fs::remove_file(&target)?;
+            }
+            fs::rename(stage.join(&output.name), target)?;
+        }
+        Ok(ExtractResult {
+            directory: directory.clone(),
+            wav_count: chosen.len(),
+            reused: false,
+            decoder_warning_count: warning_count,
+            missing,
+        })
+    })();
+    finish_stage(&stage, result)
+}
+
+/// The chosen positions that still need decoding: all of them with
+/// `overwrite`, otherwise those whose WAV is not in `directory` yet.
+fn pending_tracks(
+    pack: &crate::audio::Pack,
+    chosen: &[usize],
+    directory: &Path,
+    overwrite: bool,
+) -> Vec<usize> {
+    chosen
+        .iter()
+        .copied()
+        .filter(|position| {
+            let stream = &pack.streams[*position];
+            let name = wav_name(stream.index, stream.cue_name.as_deref().unwrap_or_default());
+            overwrite || !directory.join(name).is_file()
+        })
+        .collect()
 }
 
 /// Staging folders left by a process that was killed. Another running export
@@ -590,6 +759,7 @@ mod tests {
             character_name: Some("Tololo".to_owned()),
             overwrite: false,
             cancel: Arc::new(AtomicBool::new(false)),
+            tracks: TrackChoice::new(),
         };
         assert_eq!(
             output_directory(&source, &options),
@@ -656,6 +826,235 @@ mod tests {
             ..complete.source
         };
         assert_eq!(complete_output(&root, &changed), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "gf2-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    /// An AFS2 bank of `count` short unencrypted HCA tones, unaligned.
+    fn write_bank(path: &Path, count: usize) {
+        let streams: Vec<Vec<u8>> = (0..count)
+            .map(|stream| {
+                let samples: Vec<f32> = (0..4 * 1024)
+                    .map(|index| (index as f32 * 0.01 * (stream + 1) as f32).sin() * 0.3)
+                    .collect();
+                let mut encoder =
+                    cridecoder::HcaEncoder::new(cridecoder::HcaEncoderConfig::new(44100, 1))
+                        .unwrap();
+                let mut output = std::io::Cursor::new(Vec::new());
+                encoder.encode(&samples, &mut output).unwrap();
+                output.into_inner()
+            })
+            .collect();
+        let mut bank = b"AFS2".to_vec();
+        bank.extend_from_slice(&[2, 4, 2, 0]);
+        bank.extend_from_slice(&(count as u32).to_le_bytes());
+        bank.extend_from_slice(&1u16.to_le_bytes());
+        bank.extend_from_slice(&0u16.to_le_bytes());
+        for id in 0..count {
+            bank.extend_from_slice(&(id as u16).to_le_bytes());
+        }
+        let mut offset = 16 + count * 2 + (count + 1) * 4;
+        for stream in &streams {
+            bank.extend_from_slice(&(offset as u32).to_le_bytes());
+            offset += stream.len();
+        }
+        bank.extend_from_slice(&(offset as u32).to_le_bytes());
+        for stream in &streams {
+            bank.extend_from_slice(stream);
+        }
+        fs::write(path, bank).unwrap();
+    }
+
+    fn partial_setup(label: &str) -> (PathBuf, SourceInfo, ExtractOptions, PathBuf) {
+        let root = scratch(label);
+        let path = root.join("VO_Test_CN.awb");
+        write_bank(&path, 4);
+        let source = SourceInfo::from_path(&path, path.metadata().unwrap().len()).unwrap();
+        let output = root.join("out");
+        fs::create_dir(&output).unwrap();
+        let options = ExtractOptions {
+            output_directory: output,
+            sources: vec![],
+            character_name: Some("Test".to_owned()),
+            overwrite: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            tracks: TrackChoice::from([(path.clone(), keys(&["#2", "#4"]))]),
+        };
+        let directory = output_directory(&source, &options);
+        (root, source, options, directory)
+    }
+
+    fn names_in(directory: &Path) -> Vec<String> {
+        wav_files(directory)
+            .unwrap()
+            .iter()
+            .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_partial_export_writes_only_the_chosen_tracks_and_no_manifest() {
+        let (root, source, options, directory) = partial_setup("partial");
+        let result = extract_source(&source, &options).unwrap();
+        assert_eq!(result.directory, directory);
+        assert_eq!(result.wav_count, 2);
+        assert!(!result.reused);
+        assert_eq!(names_in(&directory), ["00002.wav", "00004.wav"]);
+        assert!(!directory.join(COMPLETION_FILE).exists());
+        assert!(!directory.join("audio-index.json").exists());
+        // The staging folder is gone.
+        assert_eq!(fs::read_dir(&options.output_directory).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_partial_export_ignores_and_keeps_a_complete_manifest() {
+        let (root, source, mut options, directory) = partial_setup("partial-full");
+        let chosen = options.tracks.clone();
+        options.tracks.clear();
+        let full = extract_source(&source, &options).unwrap();
+        assert_eq!(full.wav_count, 4);
+        let manifest = fs::read(directory.join(COMPLETION_FILE)).unwrap();
+        // With overwrite the chosen tracks are decoded again, not reused.
+        options.tracks = chosen;
+        options.overwrite = true;
+        fs::write(directory.join("00002.wav"), b"stale").unwrap();
+        let other = fs::metadata(directory.join("00001.wav"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let partial = extract_source(&source, &options).unwrap();
+        assert!(!partial.reused);
+        assert_eq!(partial.wav_count, 2);
+        assert_ne!(fs::read(directory.join("00002.wav")).unwrap(), b"stale");
+        assert_eq!(
+            fs::metadata(directory.join("00001.wav"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            other
+        );
+        assert_eq!(fs::read(directory.join(COMPLETION_FILE)).unwrap(), manifest);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_partial_export_without_overwrite_skips_existing_chosen_wavs() {
+        let (root, source, options, directory) = partial_setup("partial-skip");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("00002.wav"), b"kept").unwrap();
+        fs::write(directory.join("00003.wav"), b"other").unwrap();
+        let result = extract_source(&source, &options).unwrap();
+        assert_eq!(result.wav_count, 2);
+        assert!(!result.reused);
+        assert_eq!(fs::read(directory.join("00002.wav")).unwrap(), b"kept");
+        assert_eq!(fs::read(directory.join("00003.wav")).unwrap(), b"other");
+        assert!(fs::read(directory.join("00004.wav")).unwrap().len() > 44);
+        assert!(!directory.join("00001.wav").exists());
+        // Everything chosen exists now, so a second run writes nothing.
+        let again = extract_source(&source, &options).unwrap();
+        assert!(again.reused);
+        assert_eq!(again.wav_count, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn keys(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(|key| (*key).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_chosen_key_missing_from_the_pack_is_reported_as_a_failure() {
+        let (root, source, mut options, directory) = partial_setup("partial-missing");
+        options.tracks = TrackChoice::from([(source.path.clone(), keys(&["#2", "#9"]))]);
+        options.sources = vec![source.clone()];
+        let (sender, messages) = std::sync::mpsc::channel();
+        run_extraction(options, sender);
+        let messages: Vec<WorkerMessage> = messages.into_iter().collect();
+        let failures: Vec<&String> = messages
+            .iter()
+            .filter_map(|message| match message {
+                WorkerMessage::DecodeFailed { error, .. } => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("#9"));
+        assert!(!failures[0].contains("#2"));
+        let Some(WorkerMessage::Finished(tally)) = messages.last() else {
+            panic!("no summary");
+        };
+        assert_eq!((tally.succeeded, tally.failed, tally.wavs), (1, 1, 1));
+        assert_eq!(names_in(&directory), ["00002.wav"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_key_only_another_file_of_the_pack_has_is_not_missing() {
+        let (root, source, mut options, _) = partial_setup("partial-split");
+        // A JP file with two tracks: it lacks "#4", which CN has.
+        let jp = root.join("VO_Test_JP.awb");
+        write_bank(&jp, 2);
+        let jp_source = SourceInfo::from_path(&jp, jp.metadata().unwrap().len()).unwrap();
+        options.tracks = TrackChoice::from([
+            (source.path.clone(), keys(&["#4", "#9"])),
+            (jp.clone(), keys(&["#4", "#9"])),
+        ]);
+        options.sources = vec![source.clone(), jp_source];
+        let (sender, messages) = std::sync::mpsc::channel();
+        run_extraction(options, sender);
+        let failures: Vec<String> = messages
+            .into_iter()
+            .filter_map(|message| match message {
+                WorkerMessage::DecodeFailed { error, .. } => Some(error),
+                _ => None,
+            })
+            .collect();
+        // JP has no "#4" but CN does; only "#9" is reported.
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("#9") && !failures[0].contains("#4"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_full_export_after_a_partial_one_completes_without_overwrite() {
+        let (root, source, mut options, directory) = partial_setup("partial-then-full");
+        extract_source(&source, &options).unwrap();
+        fs::write(directory.join("notes.txt"), b"mine").unwrap();
+        options.tracks.clear();
+        let full = extract_source(&source, &options).unwrap();
+        assert!(!full.reused);
+        assert_eq!(full.wav_count, 4);
+        assert_eq!(
+            names_in(&directory),
+            ["00001.wav", "00002.wav", "00003.wav", "00004.wav"]
+        );
+        let stamp = SourceStamp::read(&source).unwrap();
+        assert_eq!(complete_output(&directory, &stamp), Some((4, 0)));
+        assert_eq!(fs::read(directory.join("notes.txt")).unwrap(), b"mine");
+        // The next run reuses it.
+        assert!(extract_source(&source, &options).unwrap().reused);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_full_export_over_a_stale_manifest_still_asks_for_overwrite() {
+        let (root, source, mut options, _) = partial_setup("stale-manifest");
+        options.tracks.clear();
+        extract_source(&source, &options).unwrap();
+        write_bank(&source.path, 3);
+        assert!(extract_source(&source, &options).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

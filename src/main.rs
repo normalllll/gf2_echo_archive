@@ -13,6 +13,7 @@ mod discovery;
 mod extraction;
 mod live2d;
 mod paths;
+mod player;
 mod portrait;
 mod roster;
 mod settings;

@@ -22,6 +22,17 @@ pub fn fmt_count(value: usize) -> String {
     out
 }
 
+/// A clip length or play position as `m:ss`, to the nearest second. The
+/// player bar and the track lists use this one format.
+pub fn clock_label(seconds: f64) -> String {
+    let whole = if seconds.is_finite() {
+        seconds.max(0.).round() as u64
+    } else {
+        0
+    };
+    format!("{}:{:02}", whole / 60, whole % 60)
+}
+
 pub fn icon(path: &'static str, size: f32, color: Color) -> Svg {
     svg()
         .path(path)
@@ -556,5 +567,20 @@ mod tests {
         assert_eq!(fmt_count(873), "873");
         assert_eq!(fmt_count(2931), "2,931");
         assert_eq!(fmt_count(1234567), "1,234,567");
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::clock_label;
+
+    #[test]
+    fn rounds_to_the_nearest_second() {
+        assert_eq!(clock_label(5.6), "0:06");
+        assert_eq!(clock_label(5.4), "0:05");
+        assert_eq!(clock_label(59.5), "1:00");
+        assert_eq!(clock_label(125.0), "2:05");
+        assert_eq!(clock_label(-1.0), "0:00");
+        assert_eq!(clock_label(f64::NAN), "0:00");
     }
 }

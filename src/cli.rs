@@ -122,6 +122,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<()> {
                 character_name: None,
                 overwrite: arguments.len() == 7,
                 cancel,
+                tracks: Default::default(),
             };
             for source in &options.sources {
                 let result = extract_source(source, &options)?;

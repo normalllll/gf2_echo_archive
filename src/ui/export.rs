@@ -26,6 +26,8 @@ pub enum ExportKind {
     /// Audio packs; Character-category packs are grouped under `character`.
     Audio {
         sources: Vec<SourceInfo>,
+        /// Sources that export only some of their tracks.
+        tracks: crate::extraction::TrackChoice,
         character: Option<String>,
     },
     /// One script, one chapter, or one character's lines (`filter`).
@@ -130,8 +132,12 @@ impl EchoArchive {
             .filter(|scope| scope.chapter)
             .map(|scope| scope.selection);
         match panel.kind {
-            ExportKind::Audio { sources, character } => {
-                if let Some(receiver) = self.state.start_audio_export(sources, character) {
+            ExportKind::Audio {
+                sources,
+                tracks,
+                character,
+            } => {
+                if let Some(receiver) = self.state.start_audio_export(sources, tracks, character) {
                     self.listen(receiver, cx);
                 }
             }

@@ -55,6 +55,14 @@ pub const BG_SEGMENT_ON: Color = Color::new(0x2E3846, 0xFFFFFF);
 pub const BG_SWITCH_OFF: Color = Color::new(0x343A44, 0xC6CBD3);
 pub const BG_INITIAL: Color = Color::new(0x262B33, 0xE3E6EA);
 pub const BG_CARD: Color = Color::new(0x1A1D22, 0xF3F4F6);
+/// An open audio pack: its header and track rows on one block.
+pub const BG_PACK_CARD: Color = Color::new(0x16191D, 0xF9FAFB);
+/// Hover on a row inside an open pack, above the zebra stripes.
+pub const BG_PACK_ROW_HOVER: Color = Color::new(0x232830, 0xE8EBEF);
+/// Small play buttons in list rows: one look on every row background
+/// (plain, striped, hovered or selected).
+pub const BG_PLAY_BUTTON: Color = Color::new(0x2C323C, 0xD9DEE5);
+pub const BG_PLAY_BUTTON_HOVER: Color = Color::new(0x3A424F, 0xCBD2DC);
 pub const BG_LOG: Color = Color::new(0x0D0F12, 0xF7F8FA);
 pub const BG_TRACK: Color = Color::new(0x2A2F36, 0xE3E6EA);
 pub const BG_WARN_PANEL: Color = Color::new(0x2A2418, 0xFEF3DC);

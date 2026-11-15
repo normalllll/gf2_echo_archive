@@ -39,7 +39,31 @@ pub enum LanguageChoice {
     English,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Player bar state that outlives the session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayerSettings {
+    /// Linear gain, 0 to 1.
+    pub volume: f32,
+    pub muted: bool,
+    /// Output device name; `None` follows the system default.
+    pub output_device: Option<String>,
+    /// Play the next item of the list when a clip ends.
+    pub autoplay_next: bool,
+}
+
+impl Default for PlayerSettings {
+    fn default() -> Self {
+        Self {
+            volume: 0.8,
+            muted: false,
+            output_device: None,
+            autoplay_next: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub game_directory: Option<PathBuf>,
     pub output_directory: Option<PathBuf>,
@@ -51,6 +75,7 @@ pub struct Settings {
     pub story_scope: StoryScope,
     pub theme: ThemeChoice,
     pub language: LanguageChoice,
+    pub player: PlayerSettings,
 }
 
 pub fn settings_path() -> Option<PathBuf> {
@@ -92,6 +117,7 @@ impl Settings {
             story_scope: field(&object, "story_scope"),
             theme: field(&object, "theme"),
             language: field(&object, "language"),
+            player: field(&object, "player"),
         };
         settings.normalize_recent();
         settings
