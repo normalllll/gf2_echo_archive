@@ -59,11 +59,26 @@ pub fn resolve_data_root(game: &Path) -> Result<PathBuf> {
         game.join("GF2_Exilium_Data/LocalCache/Data"),
         game.join("GF2 Game/GF2_Exilium_Data/LocalCache/Data"),
     ];
-    for path in candidates {
+    for path in &candidates {
         if path.join("Table").join(CONTENT_TABLE).is_file() {
-            return std::path::absolute(&path)
+            return std::path::absolute(path)
                 .context(tr!("无法解析数据目录", "Cannot resolve the data directory"));
         }
+    }
+    // The game downloads its tables after the launcher install, so a Table
+    // folder can exist (sometimes holding only empty language folders)
+    // before any table file is in it.
+    if let Some(table) = candidates
+        .iter()
+        .map(|path| path.join("Table"))
+        .find(|table| table.is_dir())
+    {
+        bail!(tr!(
+            "{} 中没有剧情表 {}。游戏资源可能还没下载完整，请先启动游戏、完成资源更新后再试；其他版本的客户端可能把表文件放在别处。",
+            "{} has no story table {}. The game resources may not be fully downloaded: start the game, let it finish updating, then try again. Other client versions may keep their tables elsewhere.",
+            table.display(),
+            CONTENT_TABLE
+        ));
     }
     bail!(tr!(
         "在所选游戏目录下找不到 LocalCache/Data/Table",
@@ -543,6 +558,29 @@ mod tests {
         save_cache(&path, &file(CACHE_VERSION, "other")).unwrap();
         assert!(load_cache(&path, CachePolicy::AcceptStale, "new", root).is_none());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn data_root_errors_tell_a_missing_table_from_an_empty_one() {
+        let game = std::env::temp_dir().join(format!("echo-archive-root-{}", std::process::id()));
+        let data = game.join("GF2_Exilium_Data/LocalCache/Data");
+        let table = data.join("Table");
+        std::fs::create_dir_all(&game).unwrap();
+        let missing = resolve_data_root(&game).unwrap_err().to_string();
+        assert!(missing.contains("LocalCache/Data/Table"), "{missing}");
+
+        std::fs::create_dir_all(table.join("jp")).unwrap();
+        std::fs::create_dir_all(table.join("kr")).unwrap();
+        let empty = resolve_data_root(&game).unwrap_err().to_string();
+        assert!(empty.contains(CONTENT_TABLE), "{empty}");
+        assert!(empty.contains(&table.display().to_string()), "{empty}");
+
+        std::fs::write(table.join(CONTENT_TABLE), b"").unwrap();
+        assert_eq!(
+            resolve_data_root(&game).unwrap(),
+            std::path::absolute(&data).unwrap()
+        );
+        std::fs::remove_dir_all(game).unwrap();
     }
 
     #[test]
