@@ -13,6 +13,7 @@ use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder};
 use index::{NAME_PREFIX, Portrait, ScanStats};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -444,15 +445,35 @@ pub fn decode(bundle_root: &Path, portrait: &Portrait) -> Result<RgbaImage> {
     ))
 }
 
+/// Encodes a transparent PNG. Fully transparent pixels are written as
+/// 0,0,0,0: their colour is a leftover of block-compressed textures and only
+/// shows up as noise in viewers that ignore alpha.
 pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
+    let raw = clear_transparent_rgb(image.as_raw());
     let mut bytes = Vec::new();
     PngEncoder::new(&mut bytes).write_image(
-        image.as_raw(),
+        &raw,
         image.width(),
         image.height(),
         image::ExtendedColorType::Rgba8,
     )?;
     Ok(bytes)
+}
+
+/// Returns the RGBA8 buffer with R, G and B zeroed wherever alpha is 0,
+/// borrowing it unchanged when no such pixel carries colour.
+fn clear_transparent_rgb(rgba: &[u8]) -> Cow<'_, [u8]> {
+    let dirty = |px: &[u8; 4]| px[3] == 0 && px[..3] != [0, 0, 0];
+    if !rgba.as_chunks::<4>().0.iter().any(dirty) {
+        return Cow::Borrowed(rgba);
+    }
+    let mut owned = rgba.to_vec();
+    for px in owned.as_chunks_mut::<4>().0 {
+        if px[3] == 0 {
+            px[..3].fill(0);
+        }
+    }
+    Cow::Owned(owned)
 }
 
 /// Composites onto white and encodes a JPEG preview.
@@ -728,6 +749,26 @@ mod tests {
     }
 
     #[test]
+    fn png_clears_colour_of_transparent_pixels() {
+        let pixels = vec![
+            200, 100, 50, 0, // transparent with leftover colour
+            200, 100, 50, 1, // barely visible
+            10, 20, 30, 255, // opaque
+            0, 0, 0, 0, // already clean
+        ];
+        let image = RgbaImage::from_raw(4, 1, pixels).unwrap();
+        let written = image::load_from_memory(&encode_png(&image).unwrap())
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(
+            written.as_raw(),
+            &[0, 0, 0, 0, 200, 100, 50, 1, 10, 20, 30, 255, 0, 0, 0, 0]
+        );
+        let clean = [1, 2, 3, 4, 0, 0, 0, 0];
+        assert!(matches!(clear_transparent_rgb(&clean), Cow::Borrowed(_)));
+    }
+
+    #[test]
     fn jpg_preview_composites_on_white() {
         let image = RgbaImage::from_raw(1, 1, vec![0, 0, 0, 0]).unwrap();
         let jpg = encode_jpg_preview(&image).unwrap();
@@ -773,7 +814,7 @@ mod tests {
             let ours = image::load_from_memory(&encode_png(&decoded).unwrap())
                 .unwrap()
                 .to_rgba8();
-            assert_eq!(ours, decoded);
+            assert_eq!(ours.as_raw()[..], *clear_transparent_rgb(decoded.as_raw()));
             let theirs = image::open(
                 root.join("portraits")
                     .join(format!("{}.png", reference.name)),
@@ -788,6 +829,10 @@ mod tests {
             };
             let (mut max_diff, mut differing) = (0u8, 0usize);
             for (a, b) in ours.pixels().zip(theirs.pixels()) {
+                // The colour of a fully transparent pixel is not part of the image.
+                if a[3] == 0 && b[3] == 0 {
+                    continue;
+                }
                 let diff = (0..4).map(|i| a[i].abs_diff(b[i])).max().unwrap();
                 max_diff = max_diff.max(diff);
                 differing += usize::from(diff != 0);
