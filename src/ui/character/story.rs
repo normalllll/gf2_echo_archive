@@ -590,7 +590,16 @@ impl EchoArchive {
                     "Export {} lines",
                     fmt_count(positions.len())
                 ),
-                subtitle: format!("{} · {}", entry.display_name(), scope.label()),
+                subtitle: format!(
+                    "{} · {} · {}",
+                    entry.display_name(),
+                    scope.label(),
+                    tr!(
+                        "另附出场脚本全文 {}",
+                        "plus the whole scripts in {}",
+                        crate::story::export::TRANSCRIPT_FILE
+                    )
+                ),
                 destination: vec!["Story".to_owned(), name],
                 thumbs: Vec::new(),
                 agree: false,

@@ -1,5 +1,6 @@
-//! Writes `story.json` / `dialogue.csv` and optionally links story voices to
-//! WAV files produced by the existing audio extractor.
+//! Writes `story.json` / `dialogue.csv` (plus a reading script of whole
+//! scripts for a character) and optionally links story voices to WAV files
+//! produced by the existing audio extractor.
 
 use super::{
     Selection, StoryIndex,
@@ -175,6 +176,12 @@ pub fn export_filtered(
         )
     );
     let mut linked = index.link(selection);
+    let transcript = match (keep, selection) {
+        (Some(keep), Selection::Character { books, .. }) => {
+            Some(character_transcript(&label, books, &linked.lines, keep))
+        }
+        _ => None,
+    };
     if let Some(keep) = keep {
         retain_lines(&mut linked, keep);
     }
@@ -298,8 +305,110 @@ pub fn export_filtered(
         &directory.join("dialogue.csv"),
         &dialogue_csv(&linked.lines),
     )?;
+    if let Some(transcript) = transcript {
+        write_atomic(&directory.join(TRANSCRIPT_FILE), transcript.as_bytes())?;
+    }
     drop(story);
     Ok((summary, linked))
+}
+
+/// Reading script written next to a character export.
+pub const TRANSCRIPT_FILE: &str = "transcript.txt";
+
+/// Name a transcript gives a line's speaker: the commander for the
+/// player-name placeholder, `？` for an unresolved speaker, the narrator for
+/// a line without one.
+fn transcript_speaker(line: &Line) -> &str {
+    match (&line.speaker, &line.speaker_id) {
+        (Some(name), _) if is_player_placeholder(name) => COMMANDER_SPEAKERS[0],
+        (Some(name), _) => name,
+        (None, Some(_)) => "？",
+        (None, None) => "旁白",
+    }
+}
+
+/// One line of text: player-name placeholders become the commander, and
+/// line breaks and the story engine's `|` segment marks become spaces, so
+/// each spoken line stays on one row.
+fn transcript_text(text: &str) -> String {
+    let mut text = text.replace("\r\n", " ").replace(['\r', '\n', '|'], " ");
+    for placeholder in PLAYER_PLACEHOLDERS {
+        text = text.replace(placeholder, COMMANDER_SPEAKERS[0]);
+    }
+    text.trim().to_owned()
+}
+
+/// Every script a character speaks in, whole, as a plain reading script
+/// for text analysis: the other speakers' lines and the narration give the
+/// character's lines their context. Scripts follow `books`; each text line
+/// is `speaker：text`, and the lines `keep` accepts (the character's own)
+/// start with `▶`. Branches are not evaluated, so the lines of alternative
+/// choices follow each other in source order.
+pub fn character_transcript(
+    name: &str,
+    books: &[String],
+    lines: &[Line],
+    keep: LineFilter,
+) -> String {
+    let mut by_script: HashMap<&str, Vec<&Line>> = HashMap::new();
+    for line in lines {
+        if line
+            .text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            by_script
+                .entry(line.identity.script.as_str())
+                .or_default()
+                .push(line);
+        }
+    }
+    let mut speakers: Vec<&str> = Vec::new();
+    let mut own = 0;
+    let mut scripts = 0;
+    let mut body = String::new();
+    for book in books {
+        let Some(script_lines) = by_script.get(book.as_str()) else {
+            continue;
+        };
+        if !script_lines.iter().any(|line| keep(line)) {
+            continue;
+        }
+        scripts += 1;
+        let label = book.strip_suffix(".book").unwrap_or(book);
+        let directory = super::sheet_directory(&script_lines[0].identity.sheet);
+        body.push_str("\n## ");
+        body.push_str(label);
+        if !directory.is_empty() {
+            body.push_str(" · ");
+            body.push_str(&directory);
+        }
+        body.push_str("\n\n");
+        for line in script_lines {
+            let speaker = transcript_speaker(line);
+            if keep(line) {
+                own += 1;
+                if !speakers.contains(&speaker) {
+                    speakers.push(speaker);
+                }
+                body.push_str("▶ ");
+            }
+            body.push_str(speaker);
+            body.push('：');
+            body.push_str(&transcript_text(line.text.as_deref().unwrap_or_default()));
+            body.push('\n');
+        }
+    }
+    let mut output = format!("# {name}\n\n");
+    output.push_str(&tr!(
+        "这是该角色出场的全部剧情脚本，按章节顺序排列，每份脚本完整收录。每行格式为「说话人：台词」，以 ▶ 开头的是该角色的台词（说话人：{speakers}）。剧情分支没有展开，不同选项的对白按脚本中的顺序依次列出。\n共 {scripts} 份脚本，其中该角色的台词 {own} 条。\n",
+        "Every story script this character appears in, whole and in chapter order. Each line reads \"speaker：line\"; lines starting with ▶ are this character's (speaker: {speakers}). Branches are not evaluated, so the lines of alternative choices follow each other in script order.\n{scripts} scripts, {own} of the lines by this character.\n",
+        speakers = speakers.join("、"),
+        scripts = scripts,
+        own = own
+    ));
+    output.push_str(&body);
+    output
 }
 
 /// Drops text lines `keep` rejects, and the control rows and unresolved
@@ -740,6 +849,57 @@ mod tests {
         let csv = String::from_utf8(dialogue_csv(&[line])).unwrap();
         assert!(csv.starts_with('\u{feff}'));
         assert!(csv.ends_with("CN_X.book,17,未知对象,\"他说：\"\"走,吧\"\"\",,\"a\nb\",,,C,\r\n"));
+    }
+
+    fn text_line(script: &str, row: i64, speaker: Option<&str>, text: &str) -> Line {
+        Line {
+            identity: Identity {
+                script: script.into(),
+                sheet: format!(
+                    "{}MainStory/CN_Chapter01/{script}.xls:S",
+                    crate::story::SHEET_PREFIX
+                ),
+                row,
+                source_bundle: String::new(),
+                source_offset: 0,
+                source_path_id: 0,
+            },
+            sequence: 0,
+            speaker_id: speaker.map(|_| "1".into()),
+            speaker: speaker.map(str::to_owned),
+            speaker_alt: None,
+            content_id: String::new(),
+            text: Some(text.into()),
+            text_alt: None,
+            voices: Vec::new(),
+            raw_cells: Cells::default(),
+        }
+    }
+
+    #[test]
+    fn transcript_keeps_whole_scripts_and_marks_the_character() {
+        let lines = vec![
+            text_line("B.book", 1, Some("美玲"), "第二段|第三段"),
+            text_line("A.book", 1, None, "风很大。"),
+            text_line("A.book", 2, Some("{}"), "你好，\n美玲。"),
+            text_line("A.book", 3, Some("美玲"), "{}，早。"),
+            text_line("A.book", 4, Some("可露凯"), "  "),
+            text_line("C.book", 1, Some("可露凯"), "不相关"),
+        ];
+        let keep = |line: &Line| line.speaker.as_deref() == Some("美玲");
+        let books = [
+            "A.book".to_owned(),
+            "B.book".to_owned(),
+            "C.book".to_owned(),
+        ];
+        let transcript = character_transcript("Mayling", &books, &lines, &keep);
+        let body = transcript.split_once("\n## ").unwrap().1;
+        assert_eq!(
+            body,
+            "A · MainStory/CN_Chapter01\n\n旁白：风很大。\n指挥官：你好， 美玲。\n▶ 美玲：指挥官，早。\n\n## B · MainStory/CN_Chapter01\n\n▶ 美玲：第二段 第三段\n"
+        );
+        assert!(transcript.starts_with("# Mayling\n"));
+        assert!(!transcript.contains("不相关"));
     }
 
     #[test]

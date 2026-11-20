@@ -33,7 +33,7 @@ It only reads local game files. It does not run the game, does not go online and
 - **Listen before exporting**: a player bar at the bottom of every page plays voices and sounds without exporting them first. It has play/pause, previous and next, a waveform you can click or drag to seek, autoplay of the next line or track, volume, and a choice of output device. Space plays or pauses, Left and Right go to the previous and next item (not while typing in a text box). Clicking the title in the bar takes you back to where the item is listed.
 - **Story lines with sound**: CN and JP play buttons on story lines and in the line details drawer.
 - **Audio packs track by track**: on a character's voice packs and on the Music & SFX page, a pack opens to its tracks. Each track can be played in CN or JP, shows its length, and has its own checkbox, so you can export a whole pack or only the tracks you chose. Recordings that share one name are listed separately (`#2`, `#3`, …), and the search also finds tracks inside open packs.
-- **Story text**: every chapter's script with speakers, exported by character or by chapter, optionally together with the matching voice lines.
+- **Story text**: every chapter's script with speakers, exported by character or by chapter, optionally together with the matching voice lines. A character export also writes `transcript.txt`: every script the character appears in, whole and in chapter order, with the character's own lines marked, ready to give to a language model for character analysis.
 - **Portraits**: full-size character art as transparent PNG.
 - **Live2D**: complete Live2D model files.
 - **By character**: voices, story lines, portraits and Live2D models of each character on one page.
